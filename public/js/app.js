@@ -8,15 +8,70 @@ let state = {
   selectedWard: 'ALL',
   searchQuery: '',
   doctorFilter: 'all',
+  kpiFilter: 'all',
   patients: [],
   currentPatient: null,
   currentTab: 'overview',
+  currentView: 'login',
+  lastWardUpdated: null,
+  tabCache: {},
+  marDate: new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10),
   tprChartInstance: null,
   auditGuides: [],
   currentOrders: [],
   orderFilter: 'ALL',
   currentUser: null,
 };
+
+function getPatientCriticalFlag(p) {
+  const v = p.latest_vitals || {};
+  return Boolean(
+    (v.sos && Number(v.sos) >= 3) ||
+    (v.news2 && Number(v.news2) >= 4) ||
+    (v.temp && Number(v.temp) >= 38.5) ||
+    (v.spo2 && Number(v.spo2) > 0 && Number(v.spo2) < 94)
+  );
+}
+
+function getPatientAllergyFlag(p) {
+  return Boolean(
+    p.drugallergy &&
+    p.drugallergy.trim().length > 0 &&
+    !p.drugallergy.includes('ไม่มี') &&
+    !p.drugallergy.includes('ปฏิเสธ')
+  );
+}
+
+function invalidatePatientCache(an) {
+  if (an && state.tabCache[an]) {
+    delete state.tabCache[an];
+  }
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('ipd_theme') || 'light';
+  document.documentElement.setAttribute('data-theme', saved);
+  const btn = document.getElementById('themeToggleBtn');
+  if (btn) {
+    btn.textContent = saved === 'dark' ? '☀️' : '🌙';
+    btn.title = saved === 'dark' ? 'สลับเป็นโหมดกลางวัน (Light Mode)' : 'สลับเป็นโหมดเวรดึก (Dark Mode)';
+  }
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute('data-theme') || 'light';
+  const next = current === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('ipd_theme', next);
+  initTheme();
+}
+
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch((err) => {
+      console.warn('ServiceWorker registration skipped:', err.message);
+    });
+  }
+}
 
 // DOM Elements Object (populated on DOMContentLoaded)
 const elements = {};
@@ -51,11 +106,20 @@ function initElements() {
 // Initialize Application
 document.addEventListener('DOMContentLoaded', async () => {
   try {
+    initTheme();
+    registerServiceWorker();
     initElements();
     initEventListeners();
     initAuth();
     initSignaturePad();
     initAdminUsers();
+
+    // Auto-refresh Ward Bed Board every 60s when visible
+    setInterval(() => {
+      if (state.currentUser && state.currentView === 'ward' && document.visibilityState === 'visible') {
+        loadPatients({ silent: true });
+      }
+    }, 60000);
 
     if (state.currentUser) {
       await loadWards();
@@ -303,6 +367,53 @@ function initEventListeners() {
 
   // Live SOS Calculator on Vital Signs Input
   initLiveSosCalculator();
+
+  // v3.0: Theme Toggle, Ward Refresh, KPI Filter Cards, Quick Bed Switcher & Audit Trail
+  const themeToggleBtn = document.getElementById('themeToggleBtn');
+  if (themeToggleBtn) themeToggleBtn.addEventListener('click', toggleTheme);
+
+  const refreshWardBtn = document.getElementById('refreshWardBtn');
+  if (refreshWardBtn) {
+    refreshWardBtn.addEventListener('click', async () => {
+      refreshWardBtn.disabled = true;
+      refreshWardBtn.textContent = '⏳ กำลังโหลด...';
+      await Promise.all([loadWards(), loadPatients()]);
+      refreshWardBtn.disabled = false;
+      refreshWardBtn.textContent = '🔄 รีเฟรช';
+      showToast('🔄 อัปเดตข้อมูลผังเตียงล่าสุดจาก HOSxP เรียบร้อย');
+    });
+  }
+
+  document.querySelectorAll('#wardKpiStrip .kpi-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      state.kpiFilter = card.dataset.kpiFilter || 'all';
+      document.querySelectorAll('#wardKpiStrip .kpi-card').forEach(c => c.classList.remove('active'));
+      card.classList.add('active');
+      renderBedGrid();
+    });
+  });
+
+  const quickSelect = document.getElementById('quickPatientSelect');
+  if (quickSelect) {
+    quickSelect.addEventListener('change', (e) => {
+      if (e.target.value && e.target.value !== state.currentPatient?.an) {
+        openPatientEMR(e.target.value);
+      }
+    });
+  }
+  const prevBtn = document.getElementById('prevPatientBtn');
+  if (prevBtn) {
+    prevBtn.addEventListener('click', () => navigateAdjacentPatient(-1));
+  }
+  const nextBtn = document.getElementById('nextPatientBtn');
+  if (nextBtn) {
+    nextBtn.addEventListener('click', () => navigateAdjacentPatient(1));
+  }
+
+  const openAuditTrailBtn = document.getElementById('openAuditTrailBtn');
+  if (openAuditTrailBtn) {
+    openAuditTrailBtn.addEventListener('click', openAuditTrailModal);
+  }
 }
 
 // -------------------------------------------------------------
@@ -453,23 +564,32 @@ function renderBedGridSkeleton(count = 6) {
   elements.bedGrid.innerHTML = cards;
 }
 
-async function loadPatients() {
+async function loadPatients(options = {}) {
   try {
-    renderBedGridSkeleton(6);
+    if (!options.silent) {
+      renderBedGridSkeleton(6);
+    }
 
     const url = `/api/patients?ward=${encodeURIComponent(state.selectedWard)}&search=${encodeURIComponent(state.searchQuery)}`;
     const res = await fetch(url);
     const json = await res.json();
     if (json.ok) {
       state.patients = json.data;
+      state.lastWardUpdated = new Date();
+      const updatedEl = document.getElementById('wardLastUpdated');
+      if (updatedEl) {
+        updatedEl.textContent = `อัปเดต: ${state.lastWardUpdated.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+      }
       renderBedGrid();
     }
   } catch (e) {
-    elements.bedGrid.innerHTML = `
-      <div style="grid-column: 1/-1; text-align: center; padding: 3rem; color: var(--rose);">
-        ❌ เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูล HOSxP: ${e.message}
-      </div>
-    `;
+    if (!options.silent) {
+      elements.bedGrid.innerHTML = `
+        <div style="grid-column: 1/-1; text-align: center; padding: 3rem; color: var(--rose);">
+          ❌ เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูล HOSxP: ${e.message}
+        </div>
+      `;
+    }
   }
 }
 
@@ -482,28 +602,51 @@ function renderBedGrid() {
   if (myCountEl) myCountEl.textContent = myCases.length;
   if (allCountEl) allCountEl.textContent = state.patients.length;
 
-  let displayList = state.patients;
+  let baseList = state.patients;
   if (state.doctorFilter === 'my' && myDocCode) {
-    displayList = myCases;
+    baseList = myCases;
+  }
+
+  // Update Ward Command Center KPI counters
+  const criticalCount = baseList.filter(getPatientCriticalFlag).length;
+  const allergyCount = baseList.filter(getPatientAllergyFlag).length;
+  const pendingDocCount = baseList.filter(p => !p.is_doctor_approved).length;
+  const kpiTotalEl = document.getElementById('kpiTotalCount');
+  const kpiCritEl = document.getElementById('kpiCriticalCount');
+  const kpiAllergyEl = document.getElementById('kpiAllergyCount');
+  const kpiPendingEl = document.getElementById('kpiPendingDocCount');
+  if (kpiTotalEl) kpiTotalEl.textContent = baseList.length;
+  if (kpiCritEl) kpiCritEl.textContent = criticalCount;
+  if (kpiAllergyEl) kpiAllergyEl.textContent = allergyCount;
+  if (kpiPendingEl) kpiPendingEl.textContent = pendingDocCount;
+
+  // Apply 1-Tap KPI Filter
+  let displayList = baseList;
+  if (state.kpiFilter === 'critical') {
+    displayList = baseList.filter(getPatientCriticalFlag);
+  } else if (state.kpiFilter === 'allergy') {
+    displayList = baseList.filter(getPatientAllergyFlag);
+  } else if (state.kpiFilter === 'pending_doc') {
+    displayList = baseList.filter(p => !p.is_doctor_approved);
   }
 
   elements.patientCountEl.textContent = `${displayList.length} คน`;
   
   if (displayList.length === 0) {
     elements.bedGrid.innerHTML = `
-      <div style="grid-column: 1/-1; text-align: center; padding: 4rem; background: white; border-radius: var(--radius-xl); border: 1.5px dashed var(--border);">
+      <div style="grid-column: 1/-1; text-align: center; padding: 4rem; background: var(--surface); border-radius: var(--radius-xl); border: 1.5px dashed var(--border);">
         <div style="font-size: 2.5rem; margin-bottom: 0.5rem;">🛏️</div>
-        <h3 style="color: var(--text-muted);">${state.doctorFilter === 'my' ? 'ไม่พบผู้ป่วยที่อยู่ในความรับผิดชอบของคุณ' : 'ไม่พบผู้ป่วยในหอผู้ป่วยนี้'}</h3>
-        <p style="font-size: 0.85rem; color: var(--text-muted);">${state.doctorFilter === 'my' ? 'กดปุ่ม "🏥 เคสทั้งหมด" เพื่อดูผู้ป่วยในหอทั้งหมด' : 'ลองเปลี่ยนหอผู้ป่วยหรือตรวจสอบคำค้นหา'}</p>
+        <h3 style="color: var(--text-muted);">${state.doctorFilter === 'my' ? 'ไม่พบผู้ป่วยที่อยู่ในความรับผิดชอบของคุณ' : 'ไม่พบผู้ป่วยตามเงื่อนไขที่เลือก'}</h3>
+        <p style="font-size: 0.85rem; color: var(--text-muted);">${state.kpiFilter !== 'all' ? 'ลองคลิกการ์ด "ผู้ป่วยครองเตียงทั้งหมด" เพื่อแสดงผู้ป่วยทั้งหมด' : 'ลองเปลี่ยนหอผู้ป่วยหรือตรวจสอบคำค้นหา'}</p>
       </div>
     `;
     return;
   }
 
   elements.bedGrid.innerHTML = displayList.map((p) => {
-    const hasAllergy = p.drugallergy && p.drugallergy.trim().length > 0 && !p.drugallergy.includes('ไม่มี') && !p.drugallergy.includes('ปฏิเสธ');
+    const hasAllergy = getPatientAllergyFlag(p);
     const v = p.latest_vitals || {};
-    const sosHigh = (v.sos && v.sos >= 3) || (v.news2 && v.news2 >= 4);
+    const sosHigh = getPatientCriticalFlag(p);
     const isDocApproved = p.is_doctor_approved;
 
     return `
@@ -648,6 +791,8 @@ async function openPatientEMR(an, options = {}) {
   const isReadOnly = !!options.isReadOnly;
   const isLegacy = !!options.isLegacy;
   const sourceView = options.sourceView || 'ward';
+  const prevAn = state.currentPatient?.an;
+  state.currentView = 'emr';
   state.lastSourceView = sourceView;
   state.isReadOnlyReview = isReadOnly;
 
@@ -658,7 +803,9 @@ async function openPatientEMR(an, options = {}) {
 
     state.currentPatient = json.data;
     state.currentPatient.is_legacy = isLegacy;
+    invalidatePatientCache(an);
     renderPatientHeader(state.currentPatient);
+    populateQuickBedSwitcher(an);
     
     // Manage Read-only & Legacy banners
     const readOnlyBanner = document.getElementById('emrReadOnlyBanner');
@@ -694,14 +841,50 @@ async function openPatientEMR(an, options = {}) {
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    // Switch to default tab
-    switchTab('overview');
+    // Switch to requested or default tab (force refresh for new chart)
+    switchTab(options.initialTab || 'overview', { force: true });
   } catch (e) {
     alert('เกิดข้อผิดพลาดในการโหลดชาร์ต: ' + e.message);
   }
 }
 
+function populateQuickBedSwitcher(currentAn) {
+  const select = document.getElementById('quickPatientSelect');
+  const prevBtn = document.getElementById('prevPatientBtn');
+  const nextBtn = document.getElementById('nextPatientBtn');
+  if (!select) return;
+
+  const list = state.patients || [];
+  if (list.length === 0) {
+    select.innerHTML = `<option value="${currentAn}">AN ${currentAn}</option>`;
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    return;
+  }
+
+  select.innerHTML = list.map(pt => `
+    <option value="${pt.an}" ${String(pt.an) === String(currentAn) ? 'selected' : ''}>
+      เตียง ${pt.bedno || '-'} • ${pt.patient_name}
+    </option>
+  `).join('');
+
+  const idx = list.findIndex(pt => String(pt.an) === String(currentAn));
+  if (prevBtn) prevBtn.disabled = list.length <= 1 || idx <= 0;
+  if (nextBtn) nextBtn.disabled = list.length <= 1 || idx === -1 || idx >= list.length - 1;
+}
+
+function navigateAdjacentPatient(delta) {
+  const list = state.patients || [];
+  if (!state.currentPatient || list.length <= 1) return;
+  const idx = list.findIndex(pt => String(pt.an) === String(state.currentPatient.an));
+  const nextIdx = idx + delta;
+  if (nextIdx >= 0 && nextIdx < list.length) {
+    openPatientEMR(list[nextIdx].an, { initialTab: state.currentTab });
+  }
+}
+
 function showLoginView() {
+  state.currentView = 'login';
   const loginView = document.getElementById('loginView');
   const wardView = document.getElementById('wardView') || elements.wardView;
   const archiveView = document.getElementById('archiveView');
@@ -976,7 +1159,7 @@ async function handleArchiveSearch(e) {
 // -------------------------------------------------------------
 // 3. EMR Tab Switching & Loading
 // -------------------------------------------------------------
-function switchTab(tabName) {
+function switchTab(tabName, options = {}) {
   state.currentTab = tabName;
   document.querySelectorAll('.chart-tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tabName);
@@ -987,6 +1170,16 @@ function switchTab(tabName) {
 
   if (!state.currentPatient) return;
   const an = state.currentPatient.an;
+  const now = Date.now();
+  const cached = state.tabCache[an]?.[tabName];
+
+  // Serve cached DOM instantly when switching between tabs of the same patient within 20s
+  if (!options.force && cached && cached.an === String(an) && (now - cached.ts) < 20000) {
+    return;
+  }
+
+  if (!state.tabCache[an]) state.tabCache[an] = {};
+  state.tabCache[an][tabName] = { an: String(an), ts: now };
 
   if (tabName === 'overview') loadOverviewTab(an);
   if (tabName === 'approval') loadApprovalTab(an);
@@ -996,6 +1189,7 @@ function switchTab(tabName) {
   if (tabName === 'orders') loadOrdersTab(an);
   if (tabName === 'mar') loadMarTab(an);
   if (tabName === 'nurse') loadNurseNotesTab(an);
+  if (tabName === 'handover') loadHandoverTab(an);
   if (tabName === 'labs') loadLabsTab(an);
   if (tabName === 'xray') loadXrayTab(an);
   if (tabName === 'diag') loadDiagnosisTab(an);
@@ -1384,9 +1578,10 @@ async function handleDelegateSubmit(e) {
       }
 
       setTimeout(() => {
+        invalidatePatientCache(state.currentPatient.an);
         closeAllModals();
         loadApprovalTab(state.currentPatient.an);
-        loadPatients();
+        loadPatients({ silent: true });
       }, 700);
     } else {
       if (alertBox) {
@@ -1443,9 +1638,10 @@ async function handleApproveCase(role) {
 
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(state.currentPatient.an);
       alert(`✓ ${json.message}`);
       loadApprovalTab(state.currentPatient.an);
-      loadPatients();
+      loadPatients({ silent: true });
     } else {
       alert(`❌ ${json.error || 'เกิดข้อผิดพลาดในการอนุมัติ'}`);
     }
@@ -1485,6 +1681,7 @@ async function handleSaveDischargeInfo() {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(state.currentPatient.an);
       showToast(json.hosxp_synced ? '🔗 บันทึกและซิงค์ข้อมูลจำหน่ายเข้าตาราง ipt (HOSxP) เรียบร้อย' : '✓ บันทึกวันและสถานะการจำหน่ายเรียบร้อย');
       state.currentPatient.dchdate = dchdate;
       state.currentPatient.dchtime = dchtime;
@@ -2167,283 +2364,463 @@ async function loadSoapTab(an) {
   `;
 }
 
-// Tab 6: Electronic Medication Administration Record (e-MAR)
-async function loadMarTab(an) {
+// Tab 6: Electronic Medication Administration Record (e-MAR - Persistent & 5R Safe)
+async function loadMarTab(an, dateOverride = null) {
   const container = document.getElementById('marContainer');
-  const res = await fetch(`/api/patient/${an}/mar`);
-  const json = await res.json();
-  const meds = json.ok ? json.data : [];
+  if (!container) return;
+  const marDate = dateOverride || state.marDate || new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  state.marDate = marDate;
 
-  container.innerHTML = `
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; flex-wrap: wrap; gap: 0.5rem;">
-      <div>
-        <h3 style="color: var(--primary-dark);">💉 ตารางการบริหารยาทางการพยาบาล (Electronic MAR)</h3>
-        <span style="font-size: 0.82rem; color: var(--text-muted);">บันทึกการให้ยาตามรอบเวลา พร้อมระบบเฝ้าระวังยาที่มีความเสี่ยงสูง (High Alert Drugs)</span>
-      </div>
-      <div style="display: flex; gap: 0.5rem;">
-        <span class="badge-tag" style="background: var(--rose-light); color: var(--rose-text);">🔴 High Alert Drug (HAD)</span>
-        <span class="badge-tag" style="background: var(--emerald-light); color: var(--emerald-text);">✓ บริหารยาแล้ว</span>
-      </div>
-    </div>
+  container.innerHTML = '<div style="text-align: center; padding: 2rem; color: var(--text-muted);">⏳ กำลังโหลดตารางบริหารยา (e-MAR)...</div>';
 
-    ${meds.length > 0 ? `
-      <div class="table-responsive">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>รายการยา & ความแรง</th>
-              <th>คำสั่งวิธีใช้ (Signa)</th>
-              <th>เช้า (08:00)</th>
-              <th>กลางวัน (12:00)</th>
-              <th>เย็น (18:00)</th>
-              <th>ก่อนนอน (20:00)</th>
-              <th>การกระทำ / ยืนยัน</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${meds.map(m => {
-              const isHad = m.criticalpriority === 'Y' || (m.drug_name && (m.drug_name.includes('Insulin') || m.drug_name.includes('Morphine') || m.drug_name.includes('Pethidine') || m.drug_name.includes('Heparin') || m.drug_name.includes('Warfarin')));
-              return `
-                <tr>
-                  <td>
-                    <div style="display: flex; align-items: center; gap: 0.35rem;">
-                      ${isHad ? '<span class="badge-tag" style="background: var(--rose-light); color: var(--rose-text); font-size: 0.7rem;">HAD</span>' : ''}
-                      <strong style="font-size: 0.95rem; color: var(--primary-dark);">${m.drug_name}</strong>
-                    </div>
-                    ${m.strength ? `<small style="color: var(--text-muted);">${m.strength}</small>` : ''}
-                  </td>
-                  <td style="color: var(--text-main); font-size: 0.88rem;">${m.usage_text || '-'}</td>
-                  <td><button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;" onclick="administerMed(this, '${(m.drug_name || m.icode).replace(/'/g, "\\'")}', 'เช้า (08:00)')">✓ ให้ยา</button></td>
-                  <td><button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;" onclick="administerMed(this, '${(m.drug_name || m.icode).replace(/'/g, "\\'")}', 'กลางวัน (12:00)')">✓ ให้ยา</button></td>
-                  <td><button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;" onclick="administerMed(this, '${(m.drug_name || m.icode).replace(/'/g, "\\'")}', 'เย็น (18:00)')">✓ ให้ยา</button></td>
-                  <td><button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;" onclick="administerMed(this, '${(m.drug_name || m.icode).replace(/'/g, "\\'")}', 'ก่อนนอน (20:00)')">✓ ให้ยา</button></td>
-                  <td>
-                    <button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.5rem; color: var(--rose);" onclick="holdMed('${(m.drug_name || m.icode).replace(/'/g, "\\'")}')">🛑 Hold ยา</button>
-                  </td>
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
-        </table>
+  try {
+    const res = await fetch(`/api/patient/${an}/mar?date=${encodeURIComponent(marDate)}`);
+    const json = await res.json();
+    const meds = json.ok ? json.data : [];
+    const records = json.ok && json.records ? json.records : {};
+    const hasAllergy = state.currentPatient && getPatientAllergyFlag(state.currentPatient);
+    const rounds = [
+      { key: 'morning', label: 'เช้า (08:00)' },
+      { key: 'noon', label: 'กลางวัน (12:00)' },
+      { key: 'evening', label: 'เย็น (18:00)' },
+      { key: 'bedtime', label: 'ก่อนนอน (20:00)' },
+    ];
+
+    container.innerHTML = `
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.75rem;">
+        <div>
+          <h3 style="color: var(--primary-dark); display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <span>💉 ตารางการบริหารยาทางการพยาบาล (Electronic MAR)</span>
+            <span class="hosxp-sync-pill">🔗 บันทึกถาวร + ซิงค์ Nurse Note (HOSxP)</span>
+          </h3>
+          <span style="font-size: 0.82rem; color: var(--text-muted);">บันทึกการให้ยาตามรอบเวลา พร้อมระบบ 5R Double-Check สำหรับยาความเสี่ยงสูง (HAD)</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+          <label style="font-size: 0.82rem; font-weight: 600; color: var(--text-sub);">📅 วันที่ให้ยา:</label>
+          <input type="date" id="marDateInput" class="form-control" value="${marDate}" style="width: auto; padding: 0.35rem 0.65rem; font-size: 0.85rem; font-weight: 600;" />
+          <span class="badge-tag" style="background: var(--rose-light); color: var(--rose-text);">🔴 HAD Alert</span>
+          <span class="badge-tag" style="background: var(--emerald-light); color: var(--emerald-text);">✓ บันทึกแล้ว</span>
+        </div>
       </div>
-    ` : `
-      <div style="text-align: center; padding: 3rem; color: var(--text-muted);">
-        ยังไม่มีรายการยาที่ต้องบริหารในช่วงนี้
-      </div>
-    `}
-  `;
+
+      ${hasAllergy ? `
+        <div style="background: #fef2f2; border: 1.5px solid #fca5a5; color: #991b1b; border-radius: var(--radius-md); padding: 0.75rem 1rem; margin-bottom: 1rem; font-size: 0.88rem; display: flex; align-items: center; gap: 0.5rem;">
+          <span style="font-size: 1.25rem;">⚠️</span>
+          <div><strong>คำเตือนการแพ้ยา (Allergy Check):</strong> ${state.currentPatient.drugallergy} — กรุณาตรวจสอบก่อนบริหารยาทุกครั้ง</div>
+        </div>
+      ` : ''}
+
+      ${meds.length > 0 ? `
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>รายการยา & ความแรง</th>
+                <th>คำสั่งวิธีใช้ (Signa)</th>
+                <th>เช้า (08:00)</th>
+                <th>กลางวัน (12:00)</th>
+                <th>เย็น (18:00)</th>
+                <th>ก่อนนอน (20:00)</th>
+                <th>Hold / งดยา</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${meds.map(m => {
+                const isHad = m.criticalpriority === 'Y' || (m.drug_name && /insulin|morphine|pethidine|heparin|warfarin|potassium chloride|kcl|digoxin|dopamine|norepinephrine|adrenaline/i.test(m.drug_name));
+                const safeName = (m.drug_name || m.icode || '').replace(/'/g, "\\'");
+                const planId = m.med_plan_number || m.icode;
+                const holdRec = records[`${planId}_hold`];
+
+                return `
+                  <tr>
+                    <td>
+                      <div style="display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">
+                        ${isHad ? '<span class="badge-tag" style="background: var(--rose-light); color: var(--rose-text); font-size: 0.7rem; font-weight: 700;">HAD</span>' : ''}
+                        ${m.is_stat === 'Y' ? '<span class="badge-tag" style="background: #fef3c7; color: #b45309; font-size: 0.7rem; font-weight: 700;">STAT</span>' : ''}
+                        <strong style="font-size: 0.95rem; color: var(--primary-dark);">${m.drug_name}</strong>
+                      </div>
+                      ${m.strength ? `<small style="color: var(--text-muted);">${m.strength}</small>` : ''}
+                      ${m.offdate ? `<div style="font-size: 0.72rem; color: var(--rose);">Off: ${new Date(m.offdate).toLocaleDateString('th-TH')}</div>` : ''}
+                    </td>
+                    <td style="color: var(--text-main); font-size: 0.86rem;">${m.usage_text || '-'}</td>
+                    ${rounds.map(r => {
+                      const rec = records[`${planId}_${r.key}`];
+                      if (rec && rec.status === 'GIVEN') {
+                        return `
+                          <td>
+                            <span class="mar-status-pill mar-status-given" title="ผู้ให้ยา: ${rec.staff || '-'} เวลา ${rec.time || '-'}">
+                              ✓ ${rec.time || 'ให้แล้ว'}
+                            </span>
+                            <div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 2px;">${(rec.staff || '').split(' ')[0]}</div>
+                          </td>
+                        `;
+                      }
+                      if (rec && rec.status === 'HOLD') {
+                        return `
+                          <td>
+                            <span class="mar-status-pill mar-status-hold" title="เหตุผล: ${rec.reason || '-'}">
+                              🛑 Hold ${rec.time || ''}
+                            </span>
+                          </td>
+                        `;
+                      }
+                      return `
+                        <td>
+                          <button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.55rem;"
+                            onclick="administerMed(this, '${planId}', '${m.icode || ''}', '${safeName}', '${r.key}', '${r.label}', ${isHad ? 'true' : 'false'})">
+                            ✓ ให้ยา
+                          </button>
+                        </td>
+                      `;
+                    }).join('')}
+                    <td>
+                      ${holdRec ? `
+                        <span class="mar-status-pill mar-status-hold" title="โดย ${holdRec.staff || '-'} : ${holdRec.reason || '-'}">
+                          🛑 Hold (${holdRec.time || '-'})
+                        </span>
+                        <div style="font-size: 0.72rem; color: var(--rose); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${holdRec.reason || ''}">${holdRec.reason || ''}</div>
+                      ` : `
+                        <button class="btn btn-secondary btn-sm" style="font-size: 0.75rem; padding: 0.25rem 0.55rem; color: var(--rose);"
+                          onclick="holdMed('${planId}', '${m.icode || ''}', '${safeName}')">
+                          🛑 Hold ยา
+                        </button>
+                      `}
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : `
+        <div style="text-align: center; padding: 3rem; color: var(--text-muted);">
+          ยังไม่มีรายการยาที่ต้องบริหารในช่วงนี้
+        </div>
+      `}
+    `;
+
+    const dateInput = document.getElementById('marDateInput');
+    if (dateInput) {
+      dateInput.addEventListener('change', (e) => {
+        if (e.target.value) loadMarTab(an, e.target.value);
+      });
+    }
+  } catch (err) {
+    container.innerHTML = `<div style="color: var(--rose); padding: 2rem; text-align: center;">❌ โหลดข้อมูล e-MAR ไม่สำเร็จ: ${err.message}</div>`;
+  }
 }
 
-async function administerMed(btnEl, drugName, round) {
-  if (!state.currentPatient) return;
+async function administerMed(btnEl, medPlanNumber, icode, drugName, roundKey, roundLabel, isHad) {
+  if (!state.currentPatient || state.isReadOnlyReview) return;
+  if (isHad) {
+    const ok = confirm(`🔴 High Alert Drug (HAD) Double-Check!\n\nยา: ${drugName}\nรอบ: ${roundLabel}\n\nยืนยันตรวจสอบหลัก 5R (Right Patient, Drug, Dose, Route, Time) ถูกต้องครบถ้วนแล้ว?`);
+    if (!ok) return;
+  }
+
   const staff = state.currentUser?.name || 'พยาบาลประจำตึก';
+  const an = state.currentPatient.an;
+  const marDate = state.marDate || new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
   try {
     if (btnEl && btnEl.tagName === 'BUTTON') {
       btnEl.disabled = true;
       btnEl.textContent = '⏳...';
     }
-    const res = await fetch(`/api/patient/${state.currentPatient.an}/mar/record`, {
+    const res = await fetch(`/api/patient/${an}/mar/record`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        drug_name: `${drugName} (รอบ ${round})`,
+        med_plan_number: medPlanNumber,
+        icode,
+        drug_name: drugName,
+        round_key: roundKey,
+        round_label: roundLabel,
         action: 'GIVEN',
         staff,
+        date: marDate,
       }),
     });
     const json = await res.json();
     if (json.ok) {
-      if (btnEl && btnEl.tagName === 'BUTTON') {
-        btnEl.style.background = '#dcfce7';
-        btnEl.style.color = '#15803d';
-        btnEl.style.borderColor = '#86efac';
-        btnEl.textContent = '✓ ให้แล้ว';
-      }
-      showToast(`🔗 บันทึกการให้ยา ${drugName} (${round}) ลง HOSxP เรียบร้อย`);
+      invalidatePatientCache(an);
+      showToast(`🔗 บันทึกการให้ยา ${drugName} (${roundLabel}) ลงระบบ & HOSxP เรียบร้อย`);
+      loadMarTab(an, marDate);
     }
   } catch (err) {
     alert('เกิดข้อผิดพลาด: ' + err.message);
   }
 }
 
-async function holdMed(drugName) {
-  if (!state.currentPatient) return;
+async function holdMed(medPlanNumber, icode, drugName) {
+  if (!state.currentPatient || state.isReadOnlyReview) return;
   const reason = prompt(`กรุณาระบุเหตุผลการ Hold ยา "${drugName}" (เช่น BP ต่ำ, NPO, คลื่นไส้รุนแรง):`);
   if (!reason) return;
   const staff = state.currentUser?.name || 'พยาบาลประจำตึก';
+  const an = state.currentPatient.an;
+  const marDate = state.marDate || new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
   try {
-    const res = await fetch(`/api/patient/${state.currentPatient.an}/mar/record`, {
+    const res = await fetch(`/api/patient/${an}/mar/record`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        med_plan_number: medPlanNumber,
+        icode,
         drug_name: drugName,
+        round_key: 'hold',
+        round_label: 'Hold/งดให้ยา',
         action: 'HOLD',
         reason,
         staff,
+        date: marDate,
       }),
     });
     const json = await res.json();
     if (json.ok) {
-      showToast(`🔗 บันทึกการ Hold ยา ${drugName} ลง HOSxP เรียบร้อย`);
+      invalidatePatientCache(an);
+      showToast(`🔗 บันทึกการ Hold ยา ${drugName} ลงระบบ & HOSxP เรียบร้อย`);
+      loadMarTab(an, marDate);
     }
   } catch (err) {
     alert('เกิดข้อผิดพลาด: ' + err.message);
   }
 }
 
-// Tab 12: Discharge Summary & MRA Audit Scorecard
-async function loadDchTab(an) {
-  const container = document.getElementById('dchContainer');
-  const res = await fetch(`/api/patient/${an}/discharge-summary`);
-  const json = await res.json();
-  if (!json.ok) {
-    container.innerHTML = '<div style="padding: 2rem; color: var(--rose);">❌ ไม่สามารถโหลดข้อมูลสรุปจำหน่ายได้</div>';
-    return;
-  }
+// Tab 7b: Shift Handover (SBAR)
+async function loadHandoverTab(an) {
+  const container = document.getElementById('handoverContainer');
+  if (!container) return;
+  container.innerHTML = '<div style="text-align: center; padding: 2rem; color: var(--text-muted);">⏳ กำลังโหลดข้อมูลการส่งเวร (SBAR Handover)...</div>';
 
-  const { patient: p, diagnoses: diags, home_medications: meds, mra_scorecard: mra } = json.data;
+  try {
+    const res = await fetch(`/api/patient/${an}/handover`);
+    const json = await res.json();
+    const list = json.ok ? json.data : [];
 
-  container.innerHTML = `
-    <!-- MRA Scorecard Banner -->
-    <div style="background: white; border: 1.5px solid var(--border); border-radius: var(--radius-lg); padding: 1.25rem; margin-bottom: 1.5rem; box-shadow: var(--shadow-sm);">
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; border-bottom: 1px solid var(--border); padding-bottom: 0.75rem; margin-bottom: 1rem;">
+    container.innerHTML = `
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; flex-wrap: wrap; gap: 0.5rem;">
         <div>
-          <h3 style="color: var(--primary-dark); font-size: 1.1rem; display: flex; align-items: center; gap: 0.5rem;">
-            ⚖️ ตรวจสอบคุณภาพเวชระเบียน (Medical Record Audit Scorecard 2026)
+          <h3 style="color: var(--primary-dark); display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <span>🤝 ระบบรับ-ส่งเวรมาตรฐาน SBAR (Shift Handover)</span>
+            <span class="hosxp-sync-pill">🔗 บันทึกแยกกะ + ซิงค์ Nurse Note (HOSxP)</span>
           </h3>
-          <span style="font-size: 0.8rem; color: var(--text-muted);">คำนวณตามเกณฑ์ MRA สปสช. / กรมการแพทย์ / D:\\myvale</span>
+          <span style="font-size: 0.82rem; color: var(--text-muted);">Situation • Background • Assessment • Recommendation เพื่อความปลอดภัยในการส่งต่อข้อมูลผู้ป่วยระหว่างเวร</span>
         </div>
-        <div style="display: flex; align-items: center; gap: 0.75rem;">
-          <span style="font-size: 1.5rem; font-weight: 800; color: ${mra.total_score >= 80 ? 'var(--emerald)' : 'var(--amber-text)'};">
-            ${mra.total_score} / 100 คะแนน
-          </span>
-          <span class="badge-tag" style="background: ${mra.is_audit_pass ? 'var(--emerald-light)' : 'var(--amber-light)'}; color: ${mra.is_audit_pass ? 'var(--emerald-text)' : 'var(--amber-text)'}; font-size: 0.9rem; font-weight: 700; padding: 0.4rem 0.8rem;">
-            ${mra.is_audit_pass ? '✓ ผ่านเกณฑ์ Audit มาตรฐาน' : '⚠️ ต้องปรับปรุงเพิ่มเติม'}
-          </span>
-        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="autoFillSbar()" style="font-weight: 700;">
+          ⚡ ดึงข้อมูลอัตโนมัติ (Auto-SBAR)
+        </button>
       </div>
 
-      <!-- Criteria Breakdown Grid -->
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; font-size: 0.85rem;">
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">1. Admission Note (20)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_admission} / 20</strong>
-        </div>
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">2. Doctor Progress Note (20)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_progress} / 20</strong>
-        </div>
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">3. Doctor Orders (15)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_orders} / 15</strong>
-        </div>
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">4. Nurse Record & TPR (20)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_nurse} / 20</strong>
-        </div>
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">5. Lab & Imaging (10)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_investigation} / 10</strong>
-        </div>
-        <div style="background: var(--surface-subtle); padding: 0.65rem; border-radius: var(--radius-md); text-align: center;">
-          <div style="color: var(--text-muted);">6. ICD-10 & Summary (15)</div>
-          <strong style="color: var(--primary-dark); font-size: 1.1rem;">${mra.score_diagnosis} / 15</strong>
-        </div>
-      </div>
-    </div>
+      <div class="sbar-grid">
+        ${!state.isReadOnlyReview ? `
+          <form id="sbarForm" class="sbar-card">
+            <h4 style="color: var(--primary-dark); margin-bottom: 0.9rem; font-size: 1rem;">📝 บันทึกส่งเวรใหม่</h4>
+            <div class="form-grid" style="margin-bottom: 0.75rem;">
+              <div class="form-group">
+                <label class="form-label">ผลัดเวร (Shift)</label>
+                <select id="sbarShiftSelect" class="form-control">
+                  <option value="เวรเช้า (08:00-16:00)">☀️ เวรเช้า (08:00-16:00)</option>
+                  <option value="เวรบ่าย (16:00-24:00)">🌆 เวรบ่าย (16:00-24:00)</option>
+                  <option value="เวรดึก (24:00-08:00)">🌙 เวรดึก (24:00-08:00)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">ระดับความสำคัญ (Priority)</label>
+                <select id="sbarPrioritySelect" class="form-control">
+                  <option value="normal">🟢 ปกติ (Stable)</option>
+                  <option value="watch">🟡 เฝ้าระวังใกล้ชิด (Watch)</option>
+                  <option value="critical">🔴 วิกฤต / เร่งด่วน (Critical)</option>
+                </select>
+              </div>
+            </div>
 
-    <!-- Official Printable Discharge Summary Sheet -->
-    <div style="background: white; border: 1.5px solid var(--border); border-radius: var(--radius-lg); padding: 2rem;" id="printableDchSummary">
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid var(--primary); padding-bottom: 1rem; margin-bottom: 1.5rem;">
+            <div class="form-group" style="margin-bottom: 0.75rem;">
+              <label class="form-label"><span class="sbar-badge" style="background: #0284c7;">S</span> Situation (สถานการณ์และอาการปัจจุบัน)</label>
+              <textarea id="sbarInputS" class="form-control" rows="2" placeholder="ระบุปัญหาสำคัญ/อาการปัจจุบันของผู้ป่วย ณ เวลาส่งเวร..." required></textarea>
+            </div>
+            <div class="form-group" style="margin-bottom: 0.75rem;">
+              <label class="form-label"><span class="sbar-badge" style="background: #0d9488;">B</span> Background (ภูมิหลัง โรคประจำตัว ประวัติแพ้ยา)</label>
+              <textarea id="sbarInputB" class="form-control" rows="2" placeholder="การวินิจฉัย, ประวัติการรักษาสำคัญ, ประวัติแพ้ยา..."></textarea>
+            </div>
+            <div class="form-group" style="margin-bottom: 0.75rem;">
+              <label class="form-label"><span class="sbar-badge" style="background: #d97706;">A</span> Assessment (สัญญาณชีพล่าสุด / การประเมิน)</label>
+              <textarea id="sbarInputA" class="form-control" rows="2" placeholder="BT, PR, BP, SpO2, I/O Balance, ผลแล็บผิดปกติ..."></textarea>
+            </div>
+            <div class="form-group" style="margin-bottom: 0.85rem;">
+              <label class="form-label"><span class="sbar-badge" style="background: #7c3aed;">R</span> Recommendation (สิ่งที่ต้องติดตาม/ทำต่อในเวรถัดไป)</label>
+              <textarea id="sbarInputR" class="form-control" rows="2" placeholder="แผนการรักษาต่อ, Lab/X-Ray ที่ต้องติดตาม, คำสั่งเฝ้าระวัง..."></textarea>
+            </div>
+
+            <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; color: var(--text-sub); margin-bottom: 0.9rem; cursor: pointer;">
+              <input type="checkbox" id="sbarSyncNurseCheckbox" checked />
+              <span>ซิงค์สรุปการส่งเวรเข้าตาราง <code>ipd_nurse_note</code> ใน HOSxP อัตโนมัติด้วย</span>
+            </label>
+
+            <button type="submit" id="saveSbarBtn" class="btn btn-primary" style="width: 100%; font-weight: 700;">
+              💾 บันทึกการส่งเวร (SBAR Handover)
+            </button>
+          </form>
+        ` : ''}
+
         <div>
-          <h2 style="color: var(--primary-dark); font-size: 1.35rem; margin-bottom: 0.25rem;">📄 ใบสรุปการรักษาพยาบาลผู้ป่วยใน (Inpatient Discharge Summary)</h2>
-          <span style="font-size: 0.88rem; color: var(--text-muted);">โรงพยาบาลวานรนิวาส &bull; กลุ่มงานการแพทย์และเวชระเบียน</span>
-        </div>
-        <button class="btn btn-secondary btn-sm" onclick="window.print()">🖨️ พิมพ์เอกสาร (Print)</button>
-      </div>
-
-      <!-- Patient Header Info Table -->
-      <table style="width: 100%; font-size: 0.9rem; margin-bottom: 1.25rem; line-height: 1.8;">
-        <tr>
-          <td style="width: 50%;"><strong>ชื่อ-สกุล:</strong> ${p.patient_name}</td>
-          <td style="width: 25%;"><strong>HN:</strong> ${p.hn}</td>
-          <td style="width: 25%;"><strong>AN:</strong> ${p.an}</td>
-        </tr>
-        <tr>
-          <td><strong>เพศ:</strong> ${p.sex === '1' ? 'ชาย' : 'หญิง'} &bull; <strong>อายุ:</strong> ${p.age} ปี</td>
-          <td><strong>Admit:</strong> ${new Date(p.regdate).toLocaleDateString('th-TH')}</td>
-          <td><strong>Discharge:</strong> ${p.dchdate ? new Date(p.dchdate).toLocaleDateString('th-TH') : 'ยังรักษาตัวอยู่'}</td>
-        </tr>
-        <tr>
-          <td><strong>หอผู้ป่วย:</strong> ${p.ward_name} (เตียง ${p.bedno || '-'})</td>
-          <td><strong>ระยะเวลานอน (LOS):</strong> ${p.los_days} วัน</td>
-          <td><strong>สิทธิ:</strong> ${p.pttype_name || p.pttype}</td>
-        </tr>
-      </table>
-
-      <!-- Diagnoses Summary -->
-      <h4 style="color: var(--primary-dark); margin-top: 1.25rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem;">
-        🩺 การวินิจฉัยโรค (Diagnoses - ICD-10)
-      </h4>
-      <table class="data-table" style="margin-bottom: 1.25rem;">
-        <thead>
-          <tr>
-            <th style="width: 25%;">ประเภท</th>
-            <th style="width: 20%;">ICD-10 Code</th>
-            <th>ชื่อโรค / คำอธิบาย</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${diags.map(d => `
-            <tr>
-              <td><strong>${d.diagtype === '1' ? 'Principal Diagnosis (โรคหลัก)' : (d.diagtype === '2' ? 'Comorbidity (โรคร่วม)' : (d.diagtype === '3' ? 'Complication (โรคแทรก)' : 'Other'))}</strong></td>
-              <td><strong style="color: var(--primary-dark);">${d.icd10}</strong></td>
-              <td>${d.icd_name || '-'}</td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-
-      <!-- Home Medication Summary -->
-      <h4 style="color: var(--primary-dark); margin-top: 1.25rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem;">
-        💊 รายการยากลับบ้าน (Home Medications)
-      </h4>
-      ${meds.length > 0 ? `
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>ชื่อยา & ความแรง</th>
-              <th>จำนวน</th>
-              <th>วิธีรับประทาน (Signa)</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${meds.map(m => `
-              <tr>
-                <td><strong>${m.drug_name}</strong> ${m.strength ? `(${m.strength})` : ''}</td>
-                <td>${m.qty} ${m.units || ''}</td>
-                <td>${m.usage_text || '-'}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      ` : '<p style="color: var(--text-muted); font-size: 0.88rem;">ไม่มีรายการยากลับบ้าน</p>'}
-
-      <!-- Signatures Footer -->
-      <div style="display: flex; justify-content: space-between; margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--border); font-size: 0.9rem;">
-        <div style="text-align: center; width: 250px;">
-          <div>..................................................................</div>
-          <div style="margin-top: 0.4rem;">( ${p.doctor_name || 'แพทย์ผู้ให้การรักษา'} )</div>
-          <small style="color: var(--text-muted);">แพทย์ผู้สรุปเวชระเบียน</small>
-        </div>
-        <div style="text-align: center; width: 250px;">
-          <div>..................................................................</div>
-          <div style="margin-top: 0.4rem;">( พยาบาลหัวหน้าหอผู้ป่วย )</div>
-          <small style="color: var(--text-muted);">ผู้ตรวจสอบความสมบูรณ์</small>
+          <h4 style="color: var(--primary-dark); margin-bottom: 0.85rem; font-size: 1rem;">📋 ประวัติการรับ-ส่งเวร (${list.length} รายการ)</h4>
+          ${list.length > 0 ? list.map(item => {
+            const pBadge = item.priority === 'critical'
+              ? '<span class="badge-tag" style="background: var(--rose-light); color: var(--rose-text);">🔴 วิกฤต</span>'
+              : (item.priority === 'watch'
+                ? '<span class="badge-tag" style="background: var(--amber-light); color: var(--amber-text);">🟡 เฝ้าระวัง</span>'
+                : '<span class="badge-tag" style="background: var(--emerald-light); color: var(--emerald-text);">🟢 ปกติ</span>');
+            return `
+              <div class="sbar-timeline-item priority-${item.priority || 'normal'}">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.55rem; flex-wrap: wrap;">
+                  <div style="display: flex; align-items: center; gap: 0.4rem;">
+                    <strong>${item.shift || 'ส่งเวร'}</strong>
+                    ${pBadge}
+                    ${item.hosxp_synced ? '<span class="badge-tag" style="background: var(--primary-light); color: var(--primary-dark); font-size: 0.7rem;">🔗 Synced HOSxP</span>' : ''}
+                  </div>
+                  <span style="font-size: 0.76rem; color: var(--text-muted);">${new Date(item.created_at).toLocaleString('th-TH')}</span>
+                </div>
+                <div style="font-size: 0.86rem; line-height: 1.55; display: flex; flex-direction: column; gap: 0.3rem;">
+                  <div><strong style="color: #0284c7;">S:</strong> ${item.s_situation || '-'}</div>
+                  <div><strong style="color: #0d9488;">B:</strong> ${item.b_background || '-'}</div>
+                  <div><strong style="color: #d97706;">A:</strong> ${item.a_assessment || '-'}</div>
+                  <div><strong style="color: #7c3aed;">R:</strong> ${item.r_recommendation || '-'}</div>
+                </div>
+                <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.45rem; text-align: right;">
+                  ✍️ ผู้ส่งเวร: <strong>${item.staff || '-'}</strong>
+                </div>
+              </div>
+            `;
+          }).join('') : `
+            <div style="text-align: center; padding: 2.5rem; color: var(--text-muted); background: var(--surface); border: 1.5px dashed var(--border); border-radius: var(--radius-lg);">
+              ยังไม่มีประวัติการส่งเวร (SBAR) สำหรับผู้ป่วยรายนี้
+            </div>
+          `}
         </div>
       </div>
-    </div>
-  `;
+    `;
+
+    const sbarForm = document.getElementById('sbarForm');
+    if (sbarForm) {
+      sbarForm.addEventListener('submit', handleSaveHandover);
+    }
+  } catch (err) {
+    container.innerHTML = `<div style="color: var(--rose); padding: 2rem; text-align: center;">❌ โหลดข้อมูลส่งเวรไม่สำเร็จ: ${err.message}</div>`;
+  }
+}
+
+async function autoFillSbar() {
+  if (!state.currentPatient) return;
+  const p = state.currentPatient;
+  const sEl = document.getElementById('sbarInputS');
+  const bEl = document.getElementById('sbarInputB');
+  const aEl = document.getElementById('sbarInputA');
+  const rEl = document.getElementById('sbarInputR');
+
+  if (sEl) sEl.value = `ผู้ป่วย ${p.patient_name} (HN ${p.hn}, เตียง ${p.bedno || '-'}) Admit วันที่ ${new Date(p.regdate).toLocaleDateString('th-TH')} ด้วยอาการสำคัญ/วินิจฉัย: ${p.prediag || '-'}`;
+  if (bEl) bEl.value = `เพศ${p.sex === '1' ? 'ชาย' : 'หญิง'} อายุ ${p.age || '-'} ปี, นอน รพ. ${p.los_days || 1} วัน, แพทย์เจ้าของไข้: ${p.doctor_name || '-'}, ประวัติแพ้ยา: ${p.drugallergy || 'ปฏิเสธแพ้ยา'}`;
+
+  try {
+    const res = await fetch(`/api/patient/${p.an}/vitals`);
+    const json = await res.json();
+    const list = json.ok ? json.data : [];
+    const latest = list[list.length - 1];
+    if (aEl && latest) {
+      aEl.value = `V/S ล่าสุด (${latest.note_time ? latest.note_time.slice(0, 5) : '-'}): BT ${latest.temperature || '-'} °C, PR ${latest.pulse || '-'} bpm, RR ${latest.respiratory_rate || '-'} /min, BP ${latest.bp_systolic || '-'}/${latest.bp_diastolic || '-'} mmHg, SpO2 ${latest.spo2_ra || latest.spo2_o2 || '-'}%, SOS = ${latest.sos_score ?? '-'}`;
+    } else if (aEl) {
+      aEl.value = 'สัญญาณชีพคงที่ ไม่มีภาวะแทรกซ้อนเฉียบพลัน';
+    }
+  } catch (e) {}
+
+  if (rEl && !rEl.value) {
+    rEl.value = 'ติดตามสัญญาณชีพตามรอบ ให้ยาตามแผนการรักษา และประเมินอาการเปลี่ยนแปลง';
+  }
+  showToast('⚡ ดึงข้อมูลผู้ป่วยและสัญญาณชีพล่าสุดลงฟอร์ม SBAR เรียบร้อย');
+}
+
+async function handleSaveHandover(e) {
+  e.preventDefault();
+  if (!state.currentPatient) return;
+  const an = state.currentPatient.an;
+  const btn = document.getElementById('saveSbarBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ กำลังบันทึก...';
+  }
+  try {
+    const payload = {
+      shift: document.getElementById('sbarShiftSelect')?.value,
+      priority: document.getElementById('sbarPrioritySelect')?.value,
+      s_situation: document.getElementById('sbarInputS')?.value.trim(),
+      b_background: document.getElementById('sbarInputB')?.value.trim(),
+      a_assessment: document.getElementById('sbarInputA')?.value.trim(),
+      r_recommendation: document.getElementById('sbarInputR')?.value.trim(),
+      staff: state.currentUser?.name || 'พยาบาลประจำตึก',
+      role: state.currentUser?.groupname || '',
+      sync_nurse_note: document.getElementById('sbarSyncNurseCheckbox')?.checked !== false,
+    };
+    const res = await fetch(`/api/patient/${an}/handover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      invalidatePatientCache(an);
+      showToast(json.hosxp_synced ? '🤝 บันทึกส่งเวร SBAR และซิงค์เข้า HOSxP เรียบร้อย' : '🤝 บันทึกส่งเวร SBAR เรียบร้อย');
+      loadHandoverTab(an);
+    } else {
+      alert('❌ ' + (json.error || 'บันทึกไม่สำเร็จ'));
+    }
+  } catch (err) {
+    alert('❌ ' + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '💾 บันทึกการส่งเวร (SBAR Handover)';
+    }
+  }
+}
+
+async function openAuditTrailModal() {
+  if (!state.currentPatient) return;
+  const modal = document.getElementById('auditTrailModal');
+  const body = document.getElementById('auditTrailBody');
+  if (!modal || !body) return;
+  modal.classList.add('open');
+  body.innerHTML = '<div style="text-align: center; padding: 2rem; color: var(--text-muted);">⏳ กำลังโหลดไทม์ไลน์การบันทึกเวชระเบียน...</div>';
+
+  try {
+    const res = await fetch(`/api/patient/${state.currentPatient.an}/audit-trail`);
+    const json = await res.json();
+    const logs = json.ok ? json.data : [];
+
+    if (logs.length === 0) {
+      body.innerHTML = `
+        <div style="text-align: center; padding: 3rem; color: var(--text-muted);">
+          <div style="font-size: 2rem; margin-bottom: 0.4rem;">📜</div>
+          <div>ยังไม่มีประวัติ Audit Log ที่บันทึกผ่าน IPD Paperless v3.0 สำหรับเคสนี้</div>
+        </div>
+      `;
+      return;
+    }
+
+    body.innerHTML = logs.map(item => `
+      <div class="audit-timeline-item">
+        <div style="flex-shrink: 0; font-size: 1.2rem;">${item.hosxp_synced ? '🔗' : '📝'}</div>
+        <div style="flex: 1; min-width: 0;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <span class="badge-tag" style="background: var(--primary-light); color: var(--primary-dark); font-size: 0.74rem; font-weight: 700;">${item.action}</span>
+            <span style="font-size: 0.76rem; color: var(--text-muted);">${new Date(item.ts).toLocaleString('th-TH')}</span>
+          </div>
+          <div style="font-size: 0.88rem; color: var(--text-main); margin-top: 0.35rem; word-break: break-word;">${item.detail || '-'}</div>
+          <div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 0.2rem;">ผู้ดำเนินการ: <strong>${item.actor || '-'}</strong></div>
+        </div>
+      </div>
+    `).join('');
+  } catch (err) {
+    body.innerHTML = `<div style="color: var(--rose); padding: 1.5rem; text-align: center;">❌ โหลด Audit Log ไม่สำเร็จ: ${err.message}</div>`;
+  }
 }
 
 // Modal open/handlers for SOAP & PE
@@ -2475,6 +2852,7 @@ async function handleAddSoap(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast('🔗 บันทึก Doctor SOAP Note และซิงค์เข้าตาราง ipd_doctor_order (HOSxP) เรียบร้อย');
       closeAllModals();
       form.reset();
@@ -2518,6 +2896,7 @@ async function handleAddPe(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast('🔗 บันทึกผลตรวจร่างกายแรกรับและซิงค์เข้าตาราง opdscreen & ipt (HOSxP) เรียบร้อย');
       closeAllModals();
       loadPeTab(an);
@@ -3104,10 +3483,11 @@ async function handleAddVitals(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast('🔗 บันทึกสัญญาณชีพและซิงค์เข้าตาราง ipd_nurse_note (HOSxP) เรียบร้อย');
       elements.vitalsModal.classList.remove('open');
       elements.vitalsForm.reset();
-      switchTab(state.currentTab);
+      switchTab(state.currentTab, { force: true });
     } else {
       alert('เกิดข้อผิดพลาด: ' + json.error);
     }
@@ -3139,10 +3519,11 @@ async function handleAddNurseNote(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast('🔗 บันทึก Nurse Focus Note และซิงค์เข้าตาราง ipd_nurse_note (HOSxP) เรียบร้อย');
       elements.nurseNoteModal.classList.remove('open');
       elements.nurseNoteForm.reset();
-      switchTab(state.currentTab);
+      switchTab(state.currentTab, { force: true });
     } else {
       alert('เกิดข้อผิดพลาด: ' + json.error);
     }
@@ -3342,6 +3723,7 @@ async function handleAddDiag(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast(`🔗 ${json.message}`);
       closeAllModals();
       loadDiagnosisTab(an);
@@ -3363,6 +3745,7 @@ async function handleDeleteDiag(iptDiagId, icdCode) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast(`🔗 ลบรหัสวินิจฉัย ${icdCode} จาก HOSxP เรียบร้อย`);
       loadDiagnosisTab(an);
     } else {
@@ -3413,6 +3796,7 @@ async function handleAddOrder(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast(`🔗 ${json.message}`);
       closeAllModals();
       loadOrdersTab(an);
@@ -3436,6 +3820,7 @@ async function handleOffOrder(medPlanNumber, itemName) {
     });
     const json = await res.json();
     if (json.ok) {
+      invalidatePatientCache(an);
       showToast(`🔗 สั่งหยุดยา ${itemName} ในตาราง medplan_ipd (HOSxP) เรียบร้อย`);
       loadOrdersTab(an);
     }

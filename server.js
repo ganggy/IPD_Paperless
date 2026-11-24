@@ -9,19 +9,33 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 3508;
 
-// Signature & Approvals storage directories
+// Signature, Approvals, MAR, Handovers & Audit Trail storage directories
 const SIGNATURES_DIR = path.join(__dirname, 'data', 'signatures');
-if (!fs.existsSync(SIGNATURES_DIR)) {
-  fs.mkdirSync(SIGNATURES_DIR, { recursive: true });
+const APPROVALS_DIR = path.join(__dirname, 'data', 'approvals');
+const MAR_DIR = path.join(__dirname, 'data', 'mar');
+const HANDOVERS_DIR = path.join(__dirname, 'data', 'handovers');
+const AUDIT_LOGS_DIR = path.join(__dirname, 'data', 'audit_logs');
+
+[SIGNATURES_DIR, APPROVALS_DIR, MAR_DIR, HANDOVERS_DIR, AUDIT_LOGS_DIR].forEach((dir) => {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+});
+
+// Atomic JSON write helper (prevents partial/corrupted files on concurrent writes or crashes)
+function atomicWriteJson(filePath, data) {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
 }
 
-const APPROVALS_DIR = path.join(__dirname, 'data', 'approvals');
-if (!fs.existsSync(APPROVALS_DIR)) {
-  fs.mkdirSync(APPROVALS_DIR, { recursive: true });
+function getThaiDateStr(dateObj = new Date()) {
+  const tzOffsetMs = 7 * 60 * 60 * 1000;
+  return new Date(dateObj.getTime() + tzOffsetMs).toISOString().slice(0, 10);
 }
 
 function getApprovalRecord(an) {
-  const filePath = path.join(APPROVALS_DIR, `${path.basename(an)}.json`);
+  const filePath = path.join(APPROVALS_DIR, `${path.basename(String(an))}.json`);
   if (fs.existsSync(filePath)) {
     try {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -33,9 +47,148 @@ function getApprovalRecord(an) {
 }
 
 function saveApprovalRecord(an, data) {
-  const filePath = path.join(APPROVALS_DIR, `${path.basename(an)}.json`);
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+  const filePath = path.join(APPROVALS_DIR, `${path.basename(String(an))}.json`);
+  atomicWriteJson(filePath, data);
   return data;
+}
+
+function getMarRecords(an, dateStr) {
+  const targetDate = dateStr || getThaiDateStr();
+  const filePath = path.join(MAR_DIR, `${path.basename(String(an))}.json`);
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const all = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return all[targetDate] || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveMarRecord(an, dateStr, record) {
+  const targetDate = dateStr || getThaiDateStr();
+  const filePath = path.join(MAR_DIR, `${path.basename(String(an))}.json`);
+  let all = {};
+  if (fs.existsSync(filePath)) {
+    try {
+      all = JSON.parse(fs.readFileSync(filePath, 'utf8')) || {};
+    } catch (e) {
+      all = {};
+    }
+  }
+  if (!all[targetDate]) all[targetDate] = {};
+  const key = `${record.med_plan_number || record.icode || 'item'}_${record.round_key || 'round'}`;
+  all[targetDate][key] = record;
+  atomicWriteJson(filePath, all);
+  return record;
+}
+
+function getHandoverRecords(an) {
+  const filePath = path.join(HANDOVERS_DIR, `${path.basename(String(an))}.json`);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const list = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Array.isArray(list) ? list : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function addHandoverRecord(an, entry) {
+  const filePath = path.join(HANDOVERS_DIR, `${path.basename(String(an))}.json`);
+  const list = getHandoverRecords(an);
+  list.unshift(entry);
+  atomicWriteJson(filePath, list.slice(0, 200));
+  return entry;
+}
+
+function appendAuditLog(an, entry) {
+  try {
+    if (!an) return;
+    const filePath = path.join(AUDIT_LOGS_DIR, `${path.basename(String(an))}.jsonl`);
+    const record = {
+      ts: new Date().toISOString(),
+      an: String(an),
+      action: entry.action || 'UPDATE',
+      actor: entry.actor || 'เจ้าหน้าที่',
+      role: entry.role || '',
+      detail: entry.detail || '',
+      hosxp_synced: Boolean(entry.hosxp_synced),
+    };
+    fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+  } catch (e) {
+    console.error('Audit log append error:', e.message);
+  }
+}
+
+function readAuditLogs(an, limit = 100) {
+  const filePath = path.join(AUDIT_LOGS_DIR, `${path.basename(String(an))}.jsonl`);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const lines = fs.readFileSync(filePath, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim().length > 0);
+    const parsed = [];
+    for (let i = lines.length - 1; i >= 0 && parsed.length < limit; i--) {
+      try {
+        parsed.push(JSON.parse(lines[i]));
+      } catch (e) {}
+    }
+    return parsed;
+  } catch (e) {
+    return [];
+  }
+}
+
+// -------------------------------------------------------------
+// High-Speed In-Memory TTL Cache & LRU Patient Photo Cache
+// -------------------------------------------------------------
+const memoryCache = new Map();
+
+function cacheGet(key) {
+  const hit = memoryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    memoryCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value, ttlMs = 30000) {
+  memoryCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  return value;
+}
+
+function cacheInvalidatePrefix(prefix) {
+  for (const key of memoryCache.keys()) {
+    if (key.startsWith(prefix)) {
+      memoryCache.delete(key);
+    }
+  }
+}
+
+const photoCache = new Map();
+const MAX_PHOTO_CACHE = 200;
+
+function getPhotoCache(hn) {
+  const item = photoCache.get(hn);
+  if (!item) return null;
+  if (Date.now() > item.expiresAt) {
+    photoCache.delete(hn);
+    return null;
+  }
+  // LRU refresh
+  photoCache.delete(hn);
+  photoCache.set(hn, item);
+  return item;
+}
+
+function setPhotoCache(hn, bufferOrNull) {
+  if (photoCache.size >= MAX_PHOTO_CACHE) {
+    const oldestKey = photoCache.keys().next().value;
+    photoCache.delete(oldestKey);
+  }
+  photoCache.set(hn, { data: bufferOrNull, expiresAt: Date.now() + 60 * 60 * 1000 });
 }
 
 // Middleware with High-Speed Compression (Gzip / Deflate)
@@ -101,8 +254,12 @@ async function getNextHosxpSerial(serialName, tableName, pkColumn) {
 // -------------------------------------------------------------
 app.get('/api/hospital-info', async (req, res) => {
   try {
+    const cached = cacheGet('hospital_info');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     const rows = await query('SELECT hospitalcode, hospitalname FROM opdconfig LIMIT 1');
     const info = rows[0] || { hospitalcode: '11101', hospitalname: 'โรงพยาบาลโคกศรีสุพรรณ' };
+    cacheSet('hospital_info', info, 10 * 60 * 1000);
     res.json({ ok: true, data: info });
   } catch (err) {
     res.json({ ok: true, data: { hospitalcode: '11101', hospitalname: 'โรงพยาบาลโคกศรีสุพรรณ' } });
@@ -668,12 +825,16 @@ app.get('/api/user/signature/:loginname', (req, res) => {
 // List Doctors for Selectors
 app.get('/api/doctors', async (req, res) => {
   try {
+    const cached = cacheGet('doctors_list');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     const doctors = await query(`
       SELECT code, name, licenseno, jobposition, spclty
       FROM doctor
       WHERE active = 'Y' AND name IS NOT NULL AND name != ''
       ORDER BY name ASC
     `);
+    cacheSet('doctors_list', doctors, 5 * 60 * 1000);
     res.json({ ok: true, data: doctors });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -683,12 +844,16 @@ app.get('/api/doctors', async (req, res) => {
 // List Nurses for Selectors & Delegation
 app.get('/api/nurses', async (req, res) => {
   try {
+    const cached = cacheGet('nurses_list');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     const nurses = await query(`
       SELECT u.loginname, u.name, u.groupname, u.department
       FROM opduser u
       WHERE u.account_disable != 'Y' OR u.account_disable IS NULL
       ORDER BY u.name ASC
     `);
+    cacheSet('nurses_list', nurses, 5 * 60 * 1000);
     res.json({ ok: true, data: nurses });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -698,9 +863,14 @@ app.get('/api/nurses', async (req, res) => {
 // Discharge Status and Type Options (dchstts, dchtype)
 app.get('/api/discharge-options', async (req, res) => {
   try {
+    const cached = cacheGet('discharge_options');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     const statuses = await query('SELECT dchstts, name FROM dchstts ORDER BY dchstts ASC');
     const types = await query('SELECT dchtype, name FROM dchtype ORDER BY dchtype ASC');
-    res.json({ ok: true, data: { statuses, types } });
+    const data = { statuses, types };
+    cacheSet('discharge_options', data, 10 * 60 * 1000);
+    res.json({ ok: true, data });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -813,6 +983,16 @@ app.post('/api/discharge-approval/save', async (req, res) => {
     }
 
     saveApprovalRecord(an, updated);
+    cacheInvalidatePrefix('patients:');
+    cacheInvalidatePrefix('wards:');
+    appendAuditLog(an, {
+      action: req.body.is_first_print ? 'PRINT_LOCK' : 'DISCHARGE_SAVE',
+      actor: req.body.printed_by || req.body.assigned_doctor_name || req.body.assigned_nurse_name || 'เจ้าหน้าที่',
+      detail: req.body.is_first_print
+        ? 'พิมพ์เอกสารและล็อกเวอร์ชัน Discharge Summary'
+        : `บันทึกข้อมูลจำหน่าย (${req.body.dchdate || '-'} ${req.body.dchstts_name || ''})`,
+      hosxp_synced: hosxpSynced,
+    });
     res.json({ ok: true, hosxp_synced: hosxpSynced, data: updated });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -872,6 +1052,13 @@ app.post('/api/discharge-approval/approve', async (req, res) => {
 
     record.updated_at = new Date().toISOString();
     saveApprovalRecord(an, record);
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: role === 'doctor' ? 'DOCTOR_APPROVE' : 'NURSE_APPROVE',
+      actor: user_name || user_login || 'ผู้ตรวจ',
+      role,
+      detail: `ลงนามอนุมัติความสมบูรณ์เวชระเบียน (${role === 'doctor' ? 'แพทย์' : 'พยาบาล'})`,
+    });
 
     res.json({ ok: true, message: `อนุมัติและลงนามเรียบร้อยในบทบาท ${role === 'doctor' ? 'แพทย์' : 'พยาบาล'}`, data: record });
   } catch (err) {
@@ -949,6 +1136,13 @@ app.post('/api/discharge-approval/delegate', async (req, res) => {
 
     record.updated_at = new Date().toISOString();
     saveApprovalRecord(an, record);
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'DELEGATE',
+      actor: delegated_by_name || 'ผู้ดูแลระบบ',
+      role: target_type,
+      detail: `มอบหมายงาน (${target_type}) ให้แก่ ${new_target_name}`,
+    });
 
     res.json({ ok: true, message: `มอบหมายงานให้ ${new_target_name} เรียบร้อยแล้ว`, data: record });
   } catch (err) {
@@ -961,6 +1155,9 @@ app.post('/api/discharge-approval/delegate', async (req, res) => {
 // -------------------------------------------------------------
 app.get('/api/wards', async (req, res) => {
   try {
+    const cached = cacheGet('wards:list');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     const wards = await query(`
       SELECT w.ward, w.name, 
              COUNT(i.an) AS active_patients,
@@ -972,6 +1169,7 @@ app.get('/api/wards', async (req, res) => {
       GROUP BY w.ward, w.name
       ORDER BY active_patients DESC, w.ward ASC
     `);
+    cacheSet('wards:list', wards, 20 * 1000);
     res.json({ ok: true, data: wards });
   } catch (err) {
     console.error('Error fetching wards:', err);
@@ -985,6 +1183,10 @@ app.get('/api/wards', async (req, res) => {
 app.get('/api/patients', async (req, res) => {
   try {
     const { ward, search } = req.query;
+    const cacheKey = `patients:${ward || 'ALL'}:${(search || '').trim().toLowerCase()}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     let sql = `
       SELECT i.an, i.hn, i.ward, w.name AS ward_name,
              concat(p.pname, p.fname, ' ', p.lname) AS patient_name,
@@ -1078,6 +1280,8 @@ app.get('/api/patients', async (req, res) => {
       };
     });
 
+    const parsedCacheKey = `patients:${req.query.ward || 'ALL'}:${(req.query.search || '').trim().toLowerCase()}`;
+    cacheSet(parsedCacheKey, parsed, 15 * 1000);
     res.json({ ok: true, data: parsed });
   } catch (err) {
     console.error('Error fetching patients:', err);
@@ -1300,16 +1504,26 @@ app.get('/api/archive/search', async (req, res) => {
 app.get('/api/patient-photo/:hn', async (req, res) => {
   try {
     const { hn } = req.params;
+    const hit = getPhotoCache(hn);
+    if (hit) {
+      if (!hit.data) return res.redirect('/images/default-avatar.svg');
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.send(hit.data);
+    }
+
     const rows = await query(`
       SELECT image FROM patient_image WHERE hn = ? ORDER BY capture_date DESC LIMIT 1
     `, [hn]);
 
     if (!rows[0] || !rows[0].image) {
+      setPhotoCache(hn, null);
       return res.redirect('/images/default-avatar.svg');
     }
 
+    setPhotoCache(hn, rows[0].image);
     res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(rows[0].image);
   } catch (err) {
     res.redirect('/images/default-avatar.svg');
@@ -1376,6 +1590,14 @@ app.post('/api/patient/:an/vitals', async (req, res) => {
       fbs || null, weight || null, height || null, calcBmi,
       note || '', staff || 'PAPERLESS_IPD'
     ]);
+
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'VITALS_ADD',
+      actor: staff || 'PAPERLESS_IPD',
+      detail: `บันทึก V/S BT:${temperature || '-'} PR:${pulse || '-'} BP:${bp_systolic || '-'}/${bp_diastolic || '-'} SpO2:${spo2_ra || '-'} SOS:${sos_score ?? '-'}`,
+      hosxp_synced: true,
+    });
 
     res.json({ ok: true, id: nextId, hosxp_synced: true, message: 'บันทึกสัญญาณชีพและซิงค์เข้าฐานข้อมูล HOSxP เรียบร้อย' });
   } catch (err) {
@@ -1483,6 +1705,14 @@ app.post('/api/patient/:an/orders', async (req, res) => {
       (staff || 'PAPERLESS').slice(0, 25),
     ]);
 
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'ORDER_ADD',
+      actor: staff || doctor_code || 'แพทย์ผู้ตรวจ',
+      detail: `สั่งยา/รักษา ${icode} x${qty || 1} (${usage_text || ''})`,
+      hosxp_synced: true,
+    });
+
     res.json({
       ok: true,
       id: nextPlanNo,
@@ -1505,6 +1735,14 @@ app.post('/api/patient/:an/orders/:med_plan_number/off', async (req, res) => {
       SET offdate = NOW(), off_time = CURTIME(), off_staff = ?, last_update = NOW(), update_datetime = NOW()
       WHERE an = ? AND med_plan_number = ?
     `, [(staff || 'PAPERLESS').slice(0, 25), an, med_plan_number]);
+
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'ORDER_OFF',
+      actor: staff || 'แพทย์ผู้ตรวจ',
+      detail: `สั่งหยุดยา med_plan_number #${med_plan_number}`,
+      hosxp_synced: true,
+    });
 
     res.json({ ok: true, hosxp_synced: true, message: 'สั่งหยุดยา (Off Order) ในระบบ HOSxP เรียบร้อย' });
   } catch (err) {
@@ -1559,6 +1797,14 @@ app.post('/api/patient/:an/nurse-notes', async (req, res) => {
       note || '', staff || 'พยาบาลผู้บันทึก', pain_score || null,
       oral_in || 0, iv_in || 0, urine_out || 0, emesis_out || 0
     ]);
+
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'NURSE_NOTE_ADD',
+      actor: staff || 'พยาบาลผู้บันทึก',
+      detail: (note || '').slice(0, 120) || `บันทึกสารน้ำ I/O (Oral:${oral_in || 0}, IV:${iv_in || 0}, Urine:${urine_out || 0})`,
+      hosxp_synced: true,
+    });
 
     res.json({ ok: true, id: nextId, hosxp_synced: true, message: 'บันทึก Nurse Note และซิงค์เข้า HOSxP เรียบร้อย' });
   } catch (err) {
@@ -1715,6 +1961,14 @@ app.post('/api/patient/:an/admission-assessment', async (req, res) => {
       await pool.query(`UPDATE ipt SET prediag = ? WHERE an = ?`, [cc.trim().slice(0, 250), an]);
     }
 
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'ADMISSION_PE_SAVE',
+      actor: req.body.staff || 'แพทย์/พยาบาลผู้ตรวจ',
+      detail: `บันทึกตรวจร่างกายแรกรับ CC: ${(cc || '-').slice(0, 80)}`,
+      hosxp_synced: true,
+    });
+
     res.json({ ok: true, hosxp_synced: true, message: 'บันทึกการประเมินแรกรับและซิงค์เข้าตาราง opdscreen / ipt ใน HOSxP เรียบร้อย' });
   } catch (err) {
     console.error('Error saving admission assessment:', err);
@@ -1767,6 +2021,14 @@ app.post('/api/patient/:an/progress-notes', async (req, res) => {
       (doctor_name || 'แพทย์ผู้ตรวจ').slice(0, 25)
     ]);
 
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'SOAP_ADD',
+      actor: doctor_name || doctor_code || 'แพทย์ผู้ตรวจ',
+      detail: `บันทึก Progress Note A: ${(pn_a || '-').slice(0, 60)} | P: ${(pn_p || '-').slice(0, 60)}`,
+      hosxp_synced: true,
+    });
+
     res.json({ ok: true, id: nextId, hosxp_synced: true, message: 'บันทึก Doctor Progress Note (SOAP) และซิงค์เข้า HOSxP เรียบร้อย' });
   } catch (err) {
     console.error('Error adding progress note:', err);
@@ -1780,6 +2042,10 @@ app.post('/api/patient/:an/progress-notes', async (req, res) => {
 app.get('/api/patient/:an/mar', async (req, res) => {
   try {
     const { an } = req.params;
+    const dateStr = (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date))
+      ? req.query.date
+      : getThaiDateStr();
+
     const meds = await query(`
       SELECT m.med_plan_number, m.an, m.icode, d.name AS drug_name, d.strength, d.units,
              d.high_cost, d.habit_forming, d.criticalpriority,
@@ -1795,27 +2061,30 @@ app.get('/api/patient/:an/mar', async (req, res) => {
       ORDER BY m.offdate ASC, m.is_stat DESC, m.orderdate DESC
     `, [an]);
 
-    res.json({ ok: true, data: meds });
+    const records = getMarRecords(an, dateStr);
+    res.json({ ok: true, date: dateStr, data: meds, records });
   } catch (err) {
     console.error('Error fetching MAR:', err);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-// POST: Record e-MAR Administration / Hold into HOSxP `ipd_nurse_note`
+// POST: Record e-MAR Administration / Hold (Atomic Local Store + HOSxP `ipd_nurse_note` Sync)
 app.post('/api/patient/:an/mar/record', async (req, res) => {
   try {
     const { an } = req.params;
-    const { drug_name, action, reason, staff } = req.body;
+    const { med_plan_number, icode, drug_name, round_key, round_label, action, reason, staff, date } = req.body;
+    const targetDate = (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) ? date : getThaiDateStr();
     const now = new Date();
-    const note_date = now.toISOString().slice(0, 10);
-    const note_time = now.toTimeString().slice(0, 8);
+    const tzTime = new Date(now.getTime() + 7 * 60 * 60 * 1000).toISOString().slice(11, 19);
+    const note_date = targetDate;
+    const note_time = tzTime;
     const note_datetime = `${note_date} ${note_time}`;
 
     const nextId = await getNextHosxpSerial('nurse_note_id', 'ipd_nurse_note', 'nurse_note_id');
     const marNote = action === 'HOLD'
-      ? `[e-MAR HOLD] งดให้ยาชั่วคราว: ${drug_name || '-'} | เหตุผล: ${reason || 'ตามดุลยพินิจทางคลินิก'}`
-      : `[e-MAR GIVEN] บริหารยาเรียบร้อย: ${drug_name || '-'} (ตรวจสอบหลัก 5R ครบถ้วน)`;
+      ? `[e-MAR HOLD] งดให้ยาชั่วคราว: ${drug_name || '-'} (${round_label || round_key || 'ตามมื้อ'}) | เหตุผล: ${reason || 'ตามดุลยพินิจทางคลินิก'}`
+      : `[e-MAR GIVEN] บริหารยาเรียบร้อย: ${drug_name || '-'} (${round_label || round_key || 'ตามมื้อ'}) (ตรวจสอบหลัก 5R ครบถ้วน)`;
 
     await pool.query(`
       INSERT INTO ipd_nurse_note (
@@ -1824,9 +2093,113 @@ app.post('/api/patient/:an/mar/record', async (req, res) => {
       ) VALUES (?, ?, ?, ?, ?, NOW(), ?, ?)
     `, [nextId, an, note_date, note_time, note_datetime, marNote, (staff || 'พยาบาลประจำตึก').slice(0, 25)]);
 
-    res.json({ ok: true, id: nextId, hosxp_synced: true, message: marNote });
+    const savedRecord = saveMarRecord(an, targetDate, {
+      med_plan_number: med_plan_number || null,
+      icode: icode || null,
+      drug_name: drug_name || '',
+      round_key: round_key || (action === 'HOLD' ? 'hold' : 'morning'),
+      round_label: round_label || '',
+      status: action === 'HOLD' ? 'HOLD' : 'GIVEN',
+      reason: reason || '',
+      staff: staff || 'พยาบาลประจำตึก',
+      time: tzTime.slice(0, 5),
+      recorded_at: now.toISOString(),
+      hosxp_note_id: nextId,
+    });
+
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: action === 'HOLD' ? 'MAR_HOLD' : 'MAR_GIVEN',
+      actor: staff || 'พยาบาลประจำตึก',
+      detail: marNote,
+      hosxp_synced: true,
+    });
+
+    res.json({ ok: true, id: nextId, hosxp_synced: true, record: savedRecord, message: marNote });
   } catch (err) {
     console.error('Error recording MAR action:', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// -------------------------------------------------------------
+// 8.5b API: Shift Handover (SBAR) & Clinical Audit Trail
+// -------------------------------------------------------------
+app.get('/api/patient/:an/handover', (req, res) => {
+  try {
+    const { an } = req.params;
+    const list = getHandoverRecords(an);
+    res.json({ ok: true, data: list });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/patient/:an/handover', async (req, res) => {
+  try {
+    const { an } = req.params;
+    const { shift, s_situation, b_background, a_assessment, r_recommendation, priority, staff, role, sync_nurse_note } = req.body;
+    if (!s_situation && !a_assessment && !r_recommendation) {
+      return res.status(400).json({ ok: false, error: 'กรุณากรอกข้อมูลการส่งเวรอย่างน้อย 1 หัวข้อ (SBAR)' });
+    }
+
+    const now = new Date();
+    const tzNow = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+    const note_date = tzNow.toISOString().slice(0, 10);
+    const note_time = tzNow.toISOString().slice(11, 19);
+    const entry = {
+      id: `sbar_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      an: String(an),
+      shift: shift || 'เวรเช้า (08:00-16:00)',
+      priority: priority || 'normal',
+      s_situation: s_situation || '',
+      b_background: b_background || '',
+      a_assessment: a_assessment || '',
+      r_recommendation: r_recommendation || '',
+      staff: staff || 'พยาบาลประจำตึก',
+      role: role || '',
+      created_at: now.toISOString(),
+      hosxp_synced: false,
+    };
+
+    let hosxpNoteId = null;
+    if (sync_nurse_note !== false) {
+      const nextId = await getNextHosxpSerial('nurse_note_id', 'ipd_nurse_note', 'nurse_note_id');
+      const sbarText = `[ส่งเวร SBAR - ${entry.shift}] S: ${entry.s_situation || '-'} | B: ${entry.b_background || '-'} | A: ${entry.a_assessment || '-'} | R: ${entry.r_recommendation || '-'}`;
+      await pool.query(`
+        INSERT INTO ipd_nurse_note (
+          nurse_note_id, an, note_date, note_time, note_datetime, entry_datetime,
+          note, staff
+        ) VALUES (?, ?, ?, ?, ?, NOW(), ?, ?)
+      `, [nextId, an, note_date, note_time, `${note_date} ${note_time}`, sbarText, (entry.staff || 'พยาบาล').slice(0, 25)]);
+      entry.hosxp_synced = true;
+      entry.hosxp_note_id = nextId;
+      hosxpNoteId = nextId;
+      cacheInvalidatePrefix('patients:');
+    }
+
+    addHandoverRecord(an, entry);
+    appendAuditLog(an, {
+      action: 'HANDOVER_SBAR',
+      actor: entry.staff,
+      role: entry.role,
+      detail: `บันทึกส่งเวร (${entry.shift}) [${entry.priority.toUpperCase()}] S: ${(entry.s_situation || '-').slice(0, 80)}`,
+      hosxp_synced: entry.hosxp_synced,
+    });
+
+    res.json({ ok: true, id: hosxpNoteId, hosxp_synced: entry.hosxp_synced, data: entry, message: 'บันทึกการส่งเวร (SBAR) เรียบร้อยแล้ว' });
+  } catch (err) {
+    console.error('Error saving SBAR handover:', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/patient/:an/audit-trail', (req, res) => {
+  try {
+    const { an } = req.params;
+    const logs = readAuditLogs(an, 150);
+    res.json({ ok: true, data: logs });
+  } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -2038,6 +2411,14 @@ app.post('/api/patient/:an/diagnosis', async (req, res) => {
       }
     }
 
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'DIAG_ADD',
+      actor: staff || doctor_code || 'แพทย์ผู้ตรวจ',
+      detail: `เพิ่มรหัสวินิจฉัย ${cleanIcd} (Type ${cleanType}) ${diagnosis_note || ''}`,
+      hosxp_synced: true,
+    });
+
     res.json({
       ok: true,
       id: nextId,
@@ -2055,6 +2436,13 @@ app.delete('/api/patient/:an/diagnosis/:ipt_diag_id', async (req, res) => {
   try {
     const { an, ipt_diag_id } = req.params;
     await pool.query('DELETE FROM iptdiag WHERE an = ? AND ipt_diag_id = ?', [an, ipt_diag_id]);
+    cacheInvalidatePrefix('patients:');
+    appendAuditLog(an, {
+      action: 'DIAG_DELETE',
+      actor: req.query.staff || 'แพทย์/Coder',
+      detail: `ลบรหัสวินิจฉัย ipt_diag_id #${ipt_diag_id}`,
+      hosxp_synced: true,
+    });
     res.json({ ok: true, hosxp_synced: true, message: 'ลบรายการวินิจฉัยออกจากตาราง iptdiag ใน HOSxP เรียบร้อย' });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -2105,6 +2493,9 @@ const GUIDE_TITLES = {
 
 app.get('/api/audit-guides', (req, res) => {
   try {
+    const cached = cacheGet('audit_guides_list');
+    if (cached) return res.json({ ok: true, cached: true, data: cached });
+
     if (!fs.existsSync(VALE_DIR)) {
       return res.json({ ok: true, data: [] });
     }
@@ -2123,6 +2514,7 @@ app.get('/api/audit-guides', (req, res) => {
         category: 'เกณฑ์มาตรฐานเวชระเบียน MRA 2026',
       };
     });
+    cacheSet('audit_guides_list', guides, 10 * 60 * 1000);
     res.json({ ok: true, data: guides });
   } catch (err) {
     console.error('Error reading vale guides:', err);
