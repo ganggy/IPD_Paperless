@@ -4034,9 +4034,20 @@ let sigCtx = null;
 let isDrawing = false;
 let sigInkColor = '#002b80';
 
+function applyRememberedUsername() {
+  const remembered = localStorage.getItem('ipd_remember_user');
+  const userInput = document.getElementById('mainLoginUsername');
+  const rememberBox = document.getElementById('rememberLoginCheckbox');
+  if (userInput && remembered) {
+    userInput.value = remembered;
+    if (rememberBox) rememberBox.checked = true;
+  }
+}
+
 function initAuth() {
   state.currentUser = JSON.parse(localStorage.getItem('ipd_user') || 'null');
   updateAuthUI();
+  applyRememberedUsername();
 
   if (!state.currentUser) {
     showLoginView();
@@ -4082,6 +4093,7 @@ function initAuth() {
         state.currentUser = null;
         localStorage.removeItem('ipd_user');
         updateAuthUI();
+        applyRememberedUsername();
         showLoginView();
       }
     });
@@ -4211,10 +4223,17 @@ async function handleMainLogin(e) {
     });
     const json = await res.json();
     if (json.ok) {
+      const rememberChecked = document.getElementById('rememberLoginCheckbox')?.checked;
+      if (rememberChecked) {
+        localStorage.setItem('ipd_remember_user', username);
+      } else {
+        localStorage.removeItem('ipd_remember_user');
+      }
       state.currentUser = json.user;
       localStorage.setItem('ipd_user', JSON.stringify(state.currentUser));
       updateAuthUI();
       document.getElementById('mainLoginForm')?.reset();
+      applyRememberedUsername();
       showWardView();
 
       // Load full hospital data upon successful login
@@ -4241,7 +4260,7 @@ async function handleMainLogin(e) {
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.innerHTML = '🔑 เข้าสู่ระบบ IPD Paperless ➔';
+      submitBtn.textContent = 'เข้าสู่ระบบ';
     }
   }
 }

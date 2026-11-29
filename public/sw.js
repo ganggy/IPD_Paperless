@@ -3,14 +3,15 @@
  * - Network-First for /api/* (always fetch live HOSxP data when online)
  * - Stale-While-Revalidate for core UI shell & static assets
  */
-const CACHE_NAME = 'ipd-paperless-v3';
+const CACHE_NAME = 'ipd-paperless-v3.1';
 const SHELL_ASSETS = [
   '/',
-  '/css/style.css?v=3.0.0',
-  '/js/app.js?v=3.0.0',
-  '/js/modules/document-engine.js',
+  '/css/style.css?v=3.1.0',
+  '/js/app.js?v=3.1.0',
+  '/js/modules/document-engine.js?v=3.1.0',
   '/manifest.json',
   '/images/default-avatar.svg',
+  '/images/login-hero-3d.png',
 ];
 
 self.addEventListener('install', (event) => {

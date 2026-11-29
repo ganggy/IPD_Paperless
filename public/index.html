@@ -14,7 +14,7 @@
   <link rel="apple-touch-icon" href="/images/default-avatar.svg" />
   
   <!-- CSS -->
-  <link rel="stylesheet" href="/css/style.css?v=3.0.0" />
+  <link rel="stylesheet" href="/css/style.css?v=3.1.0" />
   
   <!-- Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -90,128 +90,90 @@
   <!-- Main App Layout Container -->
   <main class="main-container">
 
-    <!-- VIEW 0: Full Screen Luxury Login Portal -->
+    <!-- VIEW 0: Clean Modern 3D Clay Login Stage -->
     <section id="loginView" class="view-section active login-portal-wrapper">
-      <div class="login-portal-card">
-        <!-- Left Hero Pane -->
-        <div class="login-hero-pane">
-          <div class="login-hero-header">
-            <div class="login-hospital-badge">
-              <span>🏥</span>
-              <span>โรงพยาบาลโคกศรีสุพรรณ</span>
-            </div>
-            <h2 class="login-hero-title">IPD Paperless<br/>System</h2>
-            <p class="login-hero-subtitle">
-              ระบบเวชระเบียนผู้ป่วยในอัจฉริยะแบบไร้กระดาษ เชื่อมโยงฐานข้อมูล HOSxP พร้อมมาตรฐาน Medical Record Audit 2026
-            </p>
-          </div>
-
-          <div class="login-features-list">
-            <div class="login-feature-item">
-              <div class="login-feature-icon">🛏️</div>
-              <div class="login-feature-text">
-                <strong>Smart Bed Board & EMR</strong>
-                <span>ติดตามสถานะผู้ป่วยครองเตียง และประวัติการรักษาแบบเรียลไทม์</span>
-              </div>
-            </div>
-            <div class="login-feature-item">
-              <div class="login-feature-icon">📋</div>
-              <div class="login-feature-text">
-                <strong>Doctor Orders & Nurse Notes</strong>
-                <span>บันทึกคำสั่งการรักษา การพยาบาล Focus Charting และกราฟสัญญาณชีพ TPR</span>
-              </div>
-            </div>
-            <div class="login-feature-item">
-              <div class="login-feature-icon">✍️</div>
-              <div class="login-feature-text">
-                <strong>Digital Signature & Summary</strong>
-                <span>ประทับลายเซ็นดิจิทัลแพทย์และพยาบาลบนใบสรุปจำหน่าย A4 อัตโนมัติ</span>
-              </div>
-            </div>
-            <div class="login-feature-item">
-              <div class="login-feature-icon">⚖️</div>
-              <div class="login-feature-text">
-                <strong>Medical Audit Guidelines 2026</strong>
-                <span>คู่มือและเกณฑ์มาตรฐานการตรวจสอบเวชระเบียน ครอบคลุม 16 สาขา</span>
-              </div>
+      <div class="login-split-stage">
+        <!-- Left Floating White Login Card -->
+        <div class="login-clean-card">
+          <div class="login-brand-row">
+            <div class="login-brand-logo-box">🏥</div>
+            <div>
+              <div class="login-brand-name">ระบบผู้ป่วยในแบบไร้กระดาษ (IPD Paperless)</div>
+              <div class="login-brand-hosp">โรงพยาบาลโคกศรีสุพรรณ</div>
             </div>
           </div>
 
-          <div class="login-hero-footer">
-            <span class="server-dot"></span>
-            <span>ระบบฐานข้อมูล HOSxP พร้อมใช้งาน (Online)</span>
-          </div>
-        </div>
-
-        <!-- Right Form Pane -->
-        <div class="login-form-pane">
-          <div class="login-form-header">
-            <h3 class="login-form-title">เข้าสู่ระบบ (Sign In)</h3>
-            <p class="login-form-subtitle">ยืนยันตัวตนด้วยหมอพร้อม Provider ID หรือบัญชี HOSxP</p>
-          </div>
-
-          <!-- MOPH Provider ID (Health ID) OAuth2 Login Button -->
-          <div style="margin-bottom: 1.35rem;">
-            <a href="/api/auth/provider-id/login" id="providerIdMainBtn" onclick="this.innerHTML='<span>⏳ กำลังเชื่อมต่อไปยังหมอพร้อม Provider ID...</span>'; this.style.opacity='0.85';" style="display: flex; align-items: center; justify-content: center; gap: 0.65rem; width: 100%; padding: 0.9rem 1.2rem; border-radius: 14px; background: linear-gradient(135deg, #059669 0%, #047857 50%, #065f46 100%); color: #ffffff; font-weight: 700; font-size: 0.98rem; text-decoration: none; box-shadow: 0 8px 20px rgba(5, 150, 105, 0.28); border: 1px solid #10b981; transition: all 0.2s ease;">
-              <span style="font-size: 1.25rem;">🏥</span>
-              <span>เข้าสู่ระบบด้วย Provider ID (หมอพร้อม)</span>
-            </a>
-            <div style="display: flex; align-items: center; gap: 0.75rem; margin-top: 1.2rem; color: #94a3b8; font-size: 0.78rem; font-weight: 600;">
-              <div style="flex: 1; height: 1px; background: #e2e8f0;"></div>
-              <span>หรือใช้ชื่อผู้ใช้และรหัสผ่าน HOSxP</span>
-              <div style="flex: 1; height: 1px; background: #e2e8f0;"></div>
-            </div>
-          </div>
+          <h2 class="login-clean-heading">เข้าสู่ระบบ</h2>
 
           <form id="mainLoginForm">
-            <div class="modern-form-group">
-              <label class="modern-form-label" for="mainLoginUsername">
-                ชื่อผู้ใช้ HOSxP (Username)
+            <div class="clean-form-group">
+              <label class="clean-form-label" for="mainLoginUsername">
+                ชื่อผู้ใช้ (Username)
               </label>
-              <div class="input-with-icon">
-                <span class="input-lead-icon">👤</span>
-                <input 
-                  type="text" 
-                  id="mainLoginUsername" 
-                  class="modern-input" 
-                  placeholder="เช่น war12oc, 0019, 1, beer เป็นต้น" 
-                  required 
-                  autocomplete="username" 
-                />
-              </div>
+              <input
+                type="text"
+                id="mainLoginUsername"
+                class="clean-login-input"
+                placeholder="กรุณากรอกชื่อผู้ใช้ HOSxP"
+                required
+                autocomplete="username"
+              />
             </div>
 
-            <div class="modern-form-group">
-              <label class="modern-form-label" for="mainLoginPassword">
+            <div class="clean-form-group">
+              <label class="clean-form-label" for="mainLoginPassword">
                 รหัสผ่าน (Password)
               </label>
-              <div class="input-with-icon">
-                <span class="input-lead-icon">🔒</span>
-                <input 
-                  type="password" 
-                  id="mainLoginPassword" 
-                  class="modern-input" 
-                  placeholder="กรอกรหัสผ่าน HOSxP ของท่าน" 
-                  autocomplete="current-password" 
+              <div class="clean-password-wrap">
+                <input
+                  type="password"
+                  id="mainLoginPassword"
+                  class="clean-login-input clean-password-input"
+                  placeholder="กรอกรหัสผ่าน HOSxP"
+                  autocomplete="current-password"
                 />
-                <button type="button" class="password-toggle-btn" id="toggleMainPassBtn" title="แสดง/ซ่อนรหัสผ่าน">
+                <button type="button" class="password-toggle-btn" id="toggleMainPassBtn" title="แสดง/ซ่อนรหัสผ่าน" aria-label="แสดงหรือซ่อนรหัสผ่าน">
                   👁️
                 </button>
               </div>
             </div>
 
-            <div id="mainLoginAlert" style="display: none; padding: 0.85rem 1rem; border-radius: 12px; font-size: 0.85rem; margin-bottom: 1.25rem;"></div>
+            <div class="remember-row">
+              <label class="remember-label" for="rememberLoginCheckbox">
+                <input type="checkbox" id="rememberLoginCheckbox" />
+                <span>จดจำข้อมูลการเข้าสู่ระบบ</span>
+              </label>
+            </div>
 
-            <button type="submit" id="mainLoginSubmitBtn" class="modern-login-btn">
-              <span>เข้าสู่ระบบ IPD Paperless</span>
-              <span>➔</span>
+            <div id="mainLoginAlert" style="display: none; padding: 0.78rem 0.95rem; border-radius: 12px; font-size: 0.84rem; margin-bottom: 1rem;"></div>
+
+            <button type="submit" id="mainLoginSubmitBtn" class="clean-submit-btn">
+              เข้าสู่ระบบ
             </button>
 
-            <div class="login-security-notice">
-              <span>🔒</span>
-              <span>มาตรฐานความปลอดภัยเวชระเบียนอิเล็กทรอนิกส์ • รพ.โคกศรีสุพรรณ</span>
+            <div class="clean-divider">
+              <span>หรือ</span>
+            </div>
+
+            <a href="/api/auth/provider-id/login" id="providerIdMainBtn" class="provider-id-clean-btn" onclick="this.innerHTML='<span>⏳ กำลังเชื่อมต่อไปยังหมอพร้อม Provider ID...</span>'; this.style.opacity='0.88';">
+              <span>🏥</span>
+              <span>เข้าสู่ระบบด้วย MOPH Provider ID (หมอพร้อม)</span>
+            </a>
+
+            <div class="clean-status-footer">
+              <span class="server-dot"></span>
+              <span>เชื่อมต่อฐานข้อมูล HOSxP พร้อมใช้งาน (Online)</span>
             </div>
           </form>
+        </div>
+
+        <!-- Right Seamless 3D Medical Illustration -->
+        <div class="login-3d-showcase">
+          <img
+            src="/images/login-hero-3d.png"
+            alt="IPD Paperless 3D Medical Illustration"
+            class="login-hero-3d-img"
+          />
         </div>
       </div>
     </section>
@@ -1368,7 +1330,7 @@
   <div id="toastContainer" class="toast-container"></div>
 
   <!-- Scripts -->
-  <script src="/js/modules/document-engine.js?v=3.0.0"></script>
-  <script src="/js/app.js?v=3.0.0"></script>
+  <script src="/js/modules/document-engine.js?v=3.1.0"></script>
+  <script src="/js/app.js?v=3.1.0"></script>
 </body>
 </html>
